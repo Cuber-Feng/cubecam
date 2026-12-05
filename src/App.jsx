@@ -7,7 +7,9 @@ const IDEAL_HEIGHT = 1080;
 const CROPS = [
   { label: 'Original', ratio: null },
   { label: 'Portrait 9:16', ratio: 9 / 16 },
-  { label: 'Landscape 3:4', ratio: 3 / 4 },
+  { label: 'Portrait 3:4', ratio: 3 / 4 },
+  { label: 'Landscape 16:9', ratio: 16 / 9 },
+  { label: 'Landscape 4:3', ratio: 4 / 3 },
   { label: 'Square 1:1', ratio: 1 },
 ];
 
@@ -41,6 +43,67 @@ export default function App() {
   const [scramble, setScramble] = useState(genScramble(event));
   const [flipHorizontal, setFlipHorizontal] = useState(false);
   const flipRef = useRef(false);
+  const microphoneSwitchRef = useRef(0);
+
+  const [cameras, setCameras] = useState([]);
+  const [microphones, setMicrophones] = useState([]);
+
+  const [selectedCamera, setSelectedCamera] = useState('');
+  const [selectedMicrophone, setSelectedMicrophone] = useState('');
+
+  async function getDevices() {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const cameraList = devices.filter(
+      (device) => device.kind === 'videoinput'
+    );
+
+    const microphoneList = devices.filter(
+      (device) => device.kind === 'audioinput'
+    );
+
+    setCameras(cameraList);
+    setMicrophones(microphoneList);
+
+    if (!selectedCamera && cameraList.length) {
+      setSelectedCamera(cameraList[0].deviceId);
+    }
+
+    if (!selectedMicrophone && microphoneList.length) {
+      setSelectedMicrophone(microphoneList[0].deviceId);
+    }
+  }
+
+  useEffect(() => {
+    async function initDevices() {
+      try {
+        const permissionStream =
+          await navigator.mediaDevices.getUserMedia({
+            video: true,
+            audio: true,
+          });
+
+        permissionStream.getTracks().forEach((track) => track.stop());
+
+        await getDevices();
+      } catch (error) {
+        console.error('Device initialization failed:', error);
+      }
+    }
+
+    initDevices();
+
+    navigator.mediaDevices.addEventListener(
+      'devicechange',
+      getDevices
+    );
+
+    return () => {
+      navigator.mediaDevices.removeEventListener(
+        'devicechange',
+        getDevices
+      );
+    };
+  }, []);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -172,6 +235,56 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    if (!selectedMicrophone || !streamRef.current) return;
+
+    let cancelled = false;
+    const switchId = ++microphoneSwitchRef.current;
+
+    async function switchMicrophone() {
+      try {
+        const audioStream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            deviceId: { exact: selectedMicrophone },
+          },
+          video: false,
+        });
+
+        if (cancelled || switchId !== microphoneSwitchRef.current) {
+          audioStream.getTracks().forEach((track) => track.stop());
+          return;
+        }
+
+        const stream = streamRef.current;
+        if (!stream) {
+          audioStream.getTracks().forEach((track) => track.stop());
+          return;
+        }
+
+        const oldTracks = stream.getAudioTracks();
+        const newTrack = audioStream.getAudioTracks()[0];
+        if (newTrack) {
+          oldTracks.forEach((track) => stream.removeTrack(track));
+          stream.addTrack(newTrack);
+        }
+        oldTracks.forEach((track) => track.stop());
+        audioStream.getTracks().forEach((track) => {
+          if (track !== newTrack) track.stop();
+        });
+      } catch (error) {
+        if (!cancelled) {
+          console.error('Microphone switch failed:', error);
+        }
+      }
+    }
+
+    switchMicrophone();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedMicrophone]);
+
+  useEffect(() => {
     flipRef.current = flipHorizontal;
   }, [flipHorizontal]);
 
@@ -187,7 +300,7 @@ export default function App() {
 
   // ---------- 录制 ----------
   function toggleRecording(e) {
-    e.currentTarget.blur(); // 释放焦点，避免空格再次触发按钮
+    e.currentTarget.blur();
 
     if (recorderRef.current?.state === 'recording') {
       recorderRef.current.stop();
@@ -195,28 +308,66 @@ export default function App() {
     }
 
     const out = canvasRef.current.captureStream(30);
-    streamRef.current.getAudioTracks().forEach((t) => out.addTrack(t));
+    const audioTracks = streamRef.current?.getAudioTracks() ?? [];
+    audioTracks.forEach((t) => out.addTrack(t));
 
-    const mime = ['video/mp4;codecs=avc1', 'video/webm;codecs=vp9', 'video/webm'].find((m) =>
+    // 优先选择 Resolve 兼容性更好的编码组合
+    const mimeCandidates = [
+      'video/mp4;codecs="avc1.42E01E,mp4a.40.2"', // H.264 + AAC
+      'video/mp4;codecs="avc1,mp4a.40.2"',       // H.264 + AAC
+      'video/webm;codecs="vp9,opus"',            // VP9 + Opus
+      'video/webm;codecs="vp8,opus"',            // VP8 + Opus
+    ];
+
+    const mime = mimeCandidates.find((m) =>
       MediaRecorder.isTypeSupported(m),
     );
-    const recorder = new MediaRecorder(out, { mimeType: mime, videoBitsPerSecond: 5_000_000 });
+
+    if (!mime) {
+      alert('Your browser does not support the required video formats.');
+      out.getTracks().forEach((t) => t.stop());
+      return;
+    }
+
+    const recorder = new MediaRecorder(out, {
+      mimeType: mime,
+      videoBitsPerSecond: 5_000_000,
+      audioBitsPerSecond: 128_000,
+    });
+
     const chunks = [];
-    recorder.ondataavailable = (ev) => ev.data.size && chunks.push(ev.data);
+
+    recorder.ondataavailable = (ev) => {
+      if (ev.data.size) chunks.push(ev.data);
+    };
+
     recorder.onstop = () => {
-      const blob = new Blob(chunks, { type: mime });
+      const actualMime = recorder.mimeType;
+      const blob = new Blob(chunks, { type: actualMime });
+
       const a = document.createElement('a');
       const date = new Date().toISOString().slice(0, 10);
+
       a.href = URL.createObjectURL(blob);
-      a.download = event + "_" + date + "." + (mime.includes('mp4') ? 'mp4' : 'webm');
+
+      const ext = actualMime.includes('mp4') ? 'mp4' : 'webm';
+      a.download = `${event}_${date}.${ext}`;
+
       a.click();
-      URL.revokeObjectURL(a.href);
+
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+
+      out.getTracks().forEach((t) => t.stop());
       setRecording(false);
     };
-    recorder.start(1000);
+
+    // recorder.start(1000);
+    recorder.start();
     recorderRef.current = recorder;
     setRecording(true);
   }
+
+
 
   return (
     <div className="app">
@@ -283,6 +434,38 @@ export default function App() {
         <button onClick={toggleRecording} className={recording ? 'on-rec' : ''}>
           {recording ? 'Stop' : 'Record'}
         </button>
+      </div>
+      <div>
+        <div className="device-settings">
+          <label>
+            Camera
+            <select
+              value={selectedCamera}
+              onChange={(e) => setSelectedCamera(e.target.value)}
+            >
+              {cameras.map((camera, index) => (
+                <option key={camera.deviceId} value={camera.deviceId}>
+                  {camera.label || `Camera ${index + 1}`}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label>
+            Microphone
+            <select
+              value={selectedMicrophone}
+              disabled={recording}
+              onChange={(e) => setSelectedMicrophone(e.target.value)}
+            >
+              {microphones.map((mic, index) => (
+                <option key={mic.deviceId} value={mic.deviceId}>
+                  {mic.label || `Microphone ${index + 1}`}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
       </div>
     </div>
   );
