@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { genScramble } from './tools/helper.js';
+import { genScramble, EVENTS } from './tools/helper.js';
 
 const DEFAULT_TIMER_POS = { x: 0.5, y: 0.075 };
 const FALLBACK_WIDTH = 1920;
@@ -12,14 +12,6 @@ const CROPS = [
   { label: 'Landscape 16:9', ratio: 16 / 9 },
   { label: 'Landscape 4:3', ratio: 4 / 3 },
   { label: 'Square 1:1', ratio: 1 },
-];
-
-const EVENTS = [
-  { label: '3x3', value: '3x3' },
-  { label: '3x3 OH', value: '3x3oh' },
-  { label: '3x3 BF', value: '3x3bf' },
-  { label: 'Megaminx', value: 'mega' },
-  { label: 'FTO', value: 'fto' },
 ];
 
 function buildResolutionCandidates(maxWidth, maxHeight) {
