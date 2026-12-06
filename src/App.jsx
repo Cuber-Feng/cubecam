@@ -1,8 +1,8 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { genScramble } from './tools/helper.js';
 
-const IDEAL_WIDTH = 1920;
-const IDEAL_HEIGHT = 1080;
+const FALLBACK_WIDTH = 1920;
+const FALLBACK_HEIGHT = 1080;
 
 const CROPS = [
   { label: 'Original', ratio: null },
@@ -18,8 +18,145 @@ const EVENTS = [
   { label: '3x3 OH', value: '3x3oh' },
   { label: '3x3 BF', value: '3x3bf' },
   { label: 'Megaminx', value: 'mega' },
-  { label: 'FTO', value: 'fto' }
+  { label: 'FTO', value: 'fto' },
 ];
+
+function buildResolutionCandidates(maxWidth, maxHeight) {
+  const candidates = [];
+  const seen = new Set();
+
+  const addExact = (w, h) => {
+    if (!w || !h || w > maxWidth || h > maxHeight) return;
+    const key = `${w}x${h}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    candidates.push({
+      exact: true,
+      constraint: { width: { exact: w }, height: { exact: h } },
+    });
+  };
+
+  // Prefer native 16:9 / 4:3 modes when maxWidth and maxHeight come from mixed
+  // sensor formats (e.g. 1920x1080 + Center Stage 1552x1552) so ideal matching
+  // does not fall back to the square 1552x1552 format.
+  addExact(maxWidth, maxHeight);
+  addExact(maxWidth, Math.round((maxWidth * 9) / 16));
+  addExact(maxWidth, Math.round((maxWidth * 3) / 4));
+
+  const standardModes = [
+    [3840, 2160],
+    [2560, 1440],
+    [1920, 1080],
+    [1600, 1200],
+    [1280, 720],
+  ];
+  for (const [w, h] of standardModes) {
+    addExact(w, h);
+  }
+
+  candidates.push({
+    exact: false,
+    constraint: { width: { ideal: maxWidth }, height: { ideal: maxHeight } },
+  });
+
+  return candidates;
+}
+
+async function openCameraStream(deviceId, isCancelled) {
+  const baseVideo = deviceId ? { deviceId: { exact: deviceId } } : true;
+  let stream = await navigator.mediaDevices.getUserMedia({
+    audio: false,
+    video: baseVideo,
+  });
+
+  if (isCancelled()) {
+    stream.getTracks().forEach((t) => t.stop());
+    return null;
+  }
+
+  const track = stream.getVideoTracks()[0];
+  if (!track) return stream;
+
+  const capabilities = track.getCapabilities?.();
+  const maxWidth = capabilities?.width?.max;
+  const maxHeight = capabilities?.height?.max;
+
+  if (maxWidth && maxHeight) {
+    const initial = track.getSettings?.() ?? {};
+    if (initial.width !== maxWidth || initial.height !== maxHeight) {
+      const candidates = buildResolutionCandidates(maxWidth, maxHeight);
+
+      let maximized = false;
+      for (const { exact, constraint } of candidates) {
+        try {
+          await track.applyConstraints(constraint);
+          const updated = track.getSettings?.() ?? {};
+          if (
+            exact &&
+            updated.width === constraint.width.exact &&
+            updated.height === constraint.height.exact
+          ) {
+            maximized = true;
+            break;
+          }
+          if (
+            !exact &&
+            updated.width &&
+            updated.height &&
+            (updated.width !== initial.width ||
+              updated.height !== initial.height ||
+              updated.width > 640)
+          ) {
+            maximized = true;
+            break;
+          }
+        } catch (error) {
+          console.warn('Camera resolution constraint rejected:', error);
+        }
+      }
+
+      if (!maximized && !isCancelled()) {
+        for (const { constraint } of candidates) {
+          try {
+            const reopened = await navigator.mediaDevices.getUserMedia({
+              audio: false,
+              video: {
+                ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
+                ...constraint,
+              },
+            });
+            if (isCancelled()) {
+              reopened.getTracks().forEach((t) => t.stop());
+              stream.getTracks().forEach((t) => t.stop());
+              return null;
+            }
+            stream.getTracks().forEach((t) => t.stop());
+            stream = reopened;
+            break;
+          } catch (error) {
+            console.warn('High resolution reopen rejected:', error);
+          }
+        }
+      }
+    }
+  } else {
+    try {
+      await track.applyConstraints({
+        width: { ideal: FALLBACK_WIDTH },
+        height: { ideal: FALLBACK_HEIGHT },
+      });
+    } catch (error) {
+      console.warn('Fallback resolution constraint rejected:', error);
+    }
+  }
+
+  if (isCancelled()) {
+    stream.getTracks().forEach((t) => t.stop());
+    return null;
+  }
+
+  return stream;
+}
 
 function fmt(ms) {
   const s = ms / 1000;
@@ -30,7 +167,8 @@ function fmt(ms) {
 export default function App() {
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
-  const streamRef = useRef(null);
+  const videoStreamRef = useRef(null);
+  const audioStreamRef = useRef(null);
   const recorderRef = useRef(null);
   // 计时器状态每帧都在变，放 ref 里，避免触发 React 重渲染
   const timerRef = useRef({ state: 'idle', startTime: 0, elapsed: 0, holdTimeout: null });
@@ -39,10 +177,11 @@ export default function App() {
   const [cropIdx, setCropIdx] = useState(0);
   const [offset, setOffset] = useState(0); // -1 ~ 1，在可裁切的方向上平移
   const [event, setEvent] = useState('3x3');
-  const [nextScramble, setNextScramble] = useState(true); // 用于触发 scramble 更新
-  const [scramble, setScramble] = useState(genScramble(event));
+  const eventRef = useRef('3x3');
+  const [scramble, setScramble] = useState(() => genScramble('3x3'));
   const [flipHorizontal, setFlipHorizontal] = useState(false);
   const flipRef = useRef(false);
+  const cameraSwitchRef = useRef(0);
   const microphoneSwitchRef = useRef(0);
 
   const [cameras, setCameras] = useState([]);
@@ -50,13 +189,14 @@ export default function App() {
 
   const [selectedCamera, setSelectedCamera] = useState('');
   const [selectedMicrophone, setSelectedMicrophone] = useState('');
+  const [sourceResolution, setSourceResolution] = useState('');
+  const sourceResolutionRef = useRef('');
 
-  async function getDevices() {
+  const getDevices = useCallback(async () => {
     const devices = await navigator.mediaDevices.enumerateDevices();
     const cameraList = devices.filter(
       (device) => device.kind === 'videoinput'
     );
-
     const microphoneList = devices.filter(
       (device) => device.kind === 'audioinput'
     );
@@ -64,46 +204,74 @@ export default function App() {
     setCameras(cameraList);
     setMicrophones(microphoneList);
 
-    if (!selectedCamera && cameraList.length) {
-      setSelectedCamera(cameraList[0].deviceId);
-    }
+    setSelectedCamera((current) =>
+      current && cameraList.some((c) => c.deviceId === current)
+        ? current
+        : (cameraList[0]?.deviceId ?? '')
+    );
 
-    if (!selectedMicrophone && microphoneList.length) {
-      setSelectedMicrophone(microphoneList[0].deviceId);
-    }
-  }
+    setSelectedMicrophone((current) =>
+      current && microphoneList.some((m) => m.deviceId === current)
+        ? current
+        : (microphoneList[0]?.deviceId ?? '')
+    );
+
+    return { cameraList, microphoneList };
+  }, []);
 
   useEffect(() => {
+    let cancelled = false;
+
     async function initDevices() {
       try {
-        const permissionStream =
-          await navigator.mediaDevices.getUserMedia({
-            video: true,
-            audio: true,
-          });
+        const existing = await navigator.mediaDevices.enumerateDevices();
+        const hasLabels = existing.some((d) => Boolean(d.label));
 
-        permissionStream.getTracks().forEach((track) => track.stop());
+        if (!hasLabels) {
+          const permissionRequests = [
+            { video: true, audio: true },
+            { video: true },
+            { audio: true },
+          ];
+          for (const constraints of permissionRequests) {
+            try {
+              const permissionStream =
+                await navigator.mediaDevices.getUserMedia(constraints);
+              permissionStream.getTracks().forEach((track) => track.stop());
+              break;
+            } catch (error) {
+              console.warn('Permission probe failed for', constraints, error);
+            }
+          }
+        }
 
-        await getDevices();
+        if (!cancelled) {
+          await getDevices();
+        }
       } catch (error) {
-        console.error('Device initialization failed:', error);
+        if (!cancelled) {
+          console.error('Device initialization failed:', error);
+        }
       }
     }
 
     initDevices();
 
-    navigator.mediaDevices.addEventListener(
-      'devicechange',
-      getDevices
-    );
+    const handleDeviceChange = () => {
+      if (!cancelled) {
+        getDevices().catch((error) => {
+          console.error('Failed to refresh devices:', error);
+        });
+      }
+    };
+
+    navigator.mediaDevices.addEventListener('devicechange', handleDeviceChange);
 
     return () => {
-      navigator.mediaDevices.removeEventListener(
-        'devicechange',
-        getDevices
-      );
+      cancelled = true;
+      navigator.mediaDevices.removeEventListener('devicechange', handleDeviceChange);
     };
-  }, []);
+  }, [getDevices]);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -111,24 +279,58 @@ export default function App() {
     const ctx = cv.getContext('2d');
     const timer = timerRef.current;
     let cancelled = false;
-    let frameHandle;
+    let pendingFrame = null;
+
+    function cancelScheduledFrame() {
+      if (!pendingFrame) return;
+      if (pendingFrame.type === 'rvfc' && typeof video.cancelVideoFrameCallback === 'function') {
+        video.cancelVideoFrameCallback(pendingFrame.id);
+      } else if (pendingFrame.type === 'raf') {
+        cancelAnimationFrame(pendingFrame.id);
+      }
+      pendingFrame = null;
+    }
+
+    function syncSourceResolution() {
+      const vw = video.videoWidth;
+      const vh = video.videoHeight;
+      if (vw && vh) {
+        const resolution = `${vw}x${vh}`;
+        if (sourceResolutionRef.current !== resolution) {
+          sourceResolutionRef.current = resolution;
+          setSourceResolution(resolution);
+        }
+      }
+    }
 
     // ---------- 每帧绘制：视频 + 计时器 ----------
     function draw() {
+      if (cancelled) return;
+      pendingFrame = null;
+
       const vw = video.videoWidth;
       const vh = video.videoHeight;
+      if (!vw || !vh) {
+        return;
+      }
+
+      syncSourceResolution();
+
       const { ratio, offset } = cropRef.current;
 
       // 计算要从源画面里取多大的一块 (sw × sh)
       let sw = vw;
       let sh = vh;
       if (ratio) {
-        if (vw / vh > ratio) sw = Math.round(vh * ratio); // 源更宽：裁左右
-        else sh = Math.round(vw / ratio);                 // 源更高：裁上下
+        if (vw / vh > ratio) {
+          sw = Math.min(vw, Math.max(1, Math.round(vh * ratio))); // 源更宽：裁左右
+        } else {
+          sh = Math.min(vh, Math.max(1, Math.round(vw / ratio))); // 源更高：裁上下
+        }
       }
       // offset: -1 贴最左/最上，0 居中，1 贴最右/最下
-      const sx = ((vw - sw) / 2) * (1 + offset);
-      const sy = ((vh - sh) / 2) * (1 + offset);
+      const sx = Math.round(((vw - sw) / 2) * (1 + offset));
+      const sy = Math.round(((vh - sh) / 2) * (1 + offset));
 
       const w = sw;
       const h = sh;
@@ -136,7 +338,7 @@ export default function App() {
         cv.width = w;
         cv.height = h;
       }
-      // ctx.drawImage(video, sx, sy, sw, sh, 0, 0, w, h);
+
       if (flipRef.current) {
         ctx.save();
         ctx.translate(w, 0);
@@ -161,48 +363,53 @@ export default function App() {
       ctx.strokeText(text, w / 2, fontSize * 1.15);
       ctx.fillText(text, w / 2, fontSize * 1.15);
 
-      frameHandle = video.requestVideoFrameCallback(draw);
-    }
-
-    // ---------- 摄像头 ----------
-    async function init() {
-      try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          audio: true,
-          video: {
-            width: { ideal: IDEAL_WIDTH },
-            height: { ideal: IDEAL_HEIGHT },
-            frameRate: { ideal: 30 }
-          },
-        });
-        if (cancelled) {
-          stream.getTracks().forEach((t) => t.stop());
-          return;
-        }
-        streamRef.current = stream;
-        video.srcObject = stream;
-        await video.play();
-        draw();
-      } catch (err) {
-        if (!cancelled) console.error('摄像头启动失败：', err);
+      if (typeof video.requestVideoFrameCallback === 'function') {
+        pendingFrame = { type: 'rvfc', id: video.requestVideoFrameCallback(draw) };
+      } else {
+        pendingFrame = { type: 'raf', id: requestAnimationFrame(draw) };
       }
     }
+
+    function handleVideoReady() {
+      if (cancelled) return;
+      syncSourceResolution();
+      cancelScheduledFrame();
+      draw();
+    }
+
+    video.addEventListener('loadedmetadata', handleVideoReady);
+    video.addEventListener('loadeddata', handleVideoReady);
+    video.addEventListener('playing', handleVideoReady);
+    video.addEventListener('resize', handleVideoReady);
 
     // ---------- 魔方计时器：空格 ----------
     // 按住 0.3s 变绿(ready)，松开开始；运行中再按一下停止
     function onKeyDown(e) {
-      e.preventDefault(); // 防止空格触发按钮点击/页面滚动
-      if (e.repeat) return;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.repeat) {
+        if (e.code === 'Space') e.preventDefault();
+        return;
+      }
+
+      const tagName = e.target?.tagName;
+      const isFormElement = tagName === 'INPUT' || tagName === 'SELECT' || tagName === 'TEXTAREA';
+
       if (timer.state === 'running') {
+        e.preventDefault();
         timer.elapsed = performance.now() - timer.startTime;
-        setNextScramble(prev => !prev); // 计时结束，生成下一条 scramble;
         timer.state = 'idle';
-      } else if (e.code == 'Space' && timer.state === 'idle') {
+        setScramble(genScramble(eventRef.current));
+      } else if (e.code === 'Space' && timer.state === 'idle') {
+        e.preventDefault(); // 防止空格触发按钮点击/页面滚动
         timer.state = 'holding';
-        timer.holdTimeout = setTimeout(() => (timer.state = 'ready'), 300);
-      } else if (e.code == 'ArrowRight' && timer.state == 'idle') {
-        setNextScramble(prev => !prev); // 计时结束，生成下一条 scramble;
-      } else if (e.code == 'KeyR' && timer.state == 'idle') {
+        timer.holdTimeout = setTimeout(() => {
+          timer.state = 'ready';
+        }, 300);
+      } else if (e.code === 'ArrowRight' && timer.state === 'idle' && !isFormElement) {
+        e.preventDefault();
+        setScramble(genScramble(eventRef.current));
+      } else if (e.code === 'KeyR' && timer.state === 'idle' && !isFormElement) {
+        e.preventDefault();
         timer.elapsed = 0;
       }
     }
@@ -219,30 +426,106 @@ export default function App() {
       }
     }
 
+    function onWindowBlur() {
+      clearTimeout(timer.holdTimeout);
+      if (timer.state === 'holding' || timer.state === 'ready') {
+        timer.state = 'idle';
+      }
+    }
+
     addEventListener('keydown', onKeyDown);
     addEventListener('keyup', onKeyUp);
-    init();
+    addEventListener('blur', onWindowBlur);
+
+    if (video.readyState >= 2) {
+      handleVideoReady();
+    }
 
     return () => {
       cancelled = true;
       removeEventListener('keydown', onKeyDown);
       removeEventListener('keyup', onKeyUp);
+      removeEventListener('blur', onWindowBlur);
+      video.removeEventListener('loadedmetadata', handleVideoReady);
+      video.removeEventListener('loadeddata', handleVideoReady);
+      video.removeEventListener('playing', handleVideoReady);
+      video.removeEventListener('resize', handleVideoReady);
       clearTimeout(timer.holdTimeout);
-      if (frameHandle) video.cancelVideoFrameCallback(frameHandle);
-      streamRef.current?.getTracks().forEach((t) => t.stop());
-      streamRef.current = null;
+      cancelScheduledFrame();
+      if (recorderRef.current?.state === 'recording') {
+        recorderRef.current.stop();
+      }
+      videoStreamRef.current?.getTracks().forEach((t) => t.stop());
+      videoStreamRef.current = null;
+      audioStreamRef.current?.getTracks().forEach((t) => t.stop());
+      audioStreamRef.current = null;
     };
   }, []);
 
   useEffect(() => {
-    if (!selectedMicrophone || !streamRef.current) return;
+    const video = videoRef.current;
+    if (!selectedCamera) {
+      videoStreamRef.current?.getTracks().forEach((track) => track.stop());
+      videoStreamRef.current = null;
+      if (video) {
+        video.srcObject = null;
+      }
+      sourceResolutionRef.current = '';
+      return;
+    }
+
+    let cancelled = false;
+    const switchId = ++cameraSwitchRef.current;
+    const isStale = () => cancelled || switchId !== cameraSwitchRef.current;
+
+    async function switchCamera() {
+      try {
+        const nextStream = await openCameraStream(selectedCamera, isStale);
+        if (!nextStream) return;
+
+        if (isStale()) {
+          nextStream.getTracks().forEach((track) => track.stop());
+          return;
+        }
+
+        const prevStream = videoStreamRef.current;
+        videoStreamRef.current = nextStream;
+        sourceResolutionRef.current = '';
+        setSourceResolution('');
+
+        if (video) {
+          video.srcObject = nextStream;
+          await video.play();
+        }
+
+        prevStream?.getTracks().forEach((track) => track.stop());
+      } catch (error) {
+        if (!isStale()) {
+          console.error('Camera start/switch failed:', error);
+        }
+      }
+    }
+
+    switchCamera();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedCamera]);
+
+  useEffect(() => {
+    if (!selectedMicrophone) {
+      audioStreamRef.current?.getTracks().forEach((track) => track.stop());
+      audioStreamRef.current = null;
+      return;
+    }
 
     let cancelled = false;
     const switchId = ++microphoneSwitchRef.current;
 
     async function switchMicrophone() {
       try {
-        const audioStream = await navigator.mediaDevices.getUserMedia({
+        const nextAudioStream = await navigator.mediaDevices.getUserMedia({
           audio: {
             deviceId: { exact: selectedMicrophone },
           },
@@ -250,26 +533,13 @@ export default function App() {
         });
 
         if (cancelled || switchId !== microphoneSwitchRef.current) {
-          audioStream.getTracks().forEach((track) => track.stop());
+          nextAudioStream.getTracks().forEach((track) => track.stop());
           return;
         }
 
-        const stream = streamRef.current;
-        if (!stream) {
-          audioStream.getTracks().forEach((track) => track.stop());
-          return;
-        }
-
-        const oldTracks = stream.getAudioTracks();
-        const newTrack = audioStream.getAudioTracks()[0];
-        if (newTrack) {
-          oldTracks.forEach((track) => stream.removeTrack(track));
-          stream.addTrack(newTrack);
-        }
-        oldTracks.forEach((track) => track.stop());
-        audioStream.getTracks().forEach((track) => {
-          if (track !== newTrack) track.stop();
-        });
+        const prevAudioStream = audioStreamRef.current;
+        audioStreamRef.current = nextAudioStream;
+        prevAudioStream?.getTracks().forEach((track) => track.stop());
       } catch (error) {
         if (!cancelled) {
           console.error('Microphone switch failed:', error);
@@ -292,11 +562,9 @@ export default function App() {
     cropRef.current = { ratio: CROPS[cropIdx].ratio, offset };
   }, [cropIdx, offset]);
 
-  // update scramble when event or nextScramble changes
   useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    setScramble(genScramble(event));
-  }, [nextScramble, event]);
+    eventRef.current = event;
+  }, [event]);
 
   // ---------- 录制 ----------
   function toggleRecording(e) {
@@ -307,17 +575,33 @@ export default function App() {
       return;
     }
 
-    const out = canvasRef.current.captureStream(30);
-    const audioTracks = streamRef.current?.getAudioTracks() ?? [];
+    const canvas = canvasRef.current;
+    if (!canvas || !canvas.width || !canvas.height) {
+      alert('Camera is not ready yet.');
+      return;
+    }
+
+    const out = canvas.captureStream(30);
+    // Clone audio tracks so stopping the recording does not stop the live mic stream.
+    const audioTracks = (audioStreamRef.current?.getAudioTracks() ?? []).map((t) => t.clone());
     audioTracks.forEach((t) => out.addTrack(t));
 
     // 优先选择 Resolve 兼容性更好的编码组合
-    const mimeCandidates = [
-      'video/mp4;codecs="avc1.42E01E,mp4a.40.2"', // H.264 + AAC
-      'video/mp4;codecs="avc1,mp4a.40.2"',       // H.264 + AAC
-      'video/webm;codecs="vp9,opus"',            // VP9 + Opus
-      'video/webm;codecs="vp8,opus"',            // VP8 + Opus
-    ];
+    const mimeCandidates = audioTracks.length
+      ? [
+          'video/mp4;codecs="avc1.42E01E,mp4a.40.2"', // H.264 + AAC
+          'video/mp4;codecs="avc1,mp4a.40.2"',       // H.264 + AAC
+          'video/webm;codecs="vp9,opus"',            // VP9 + Opus
+          'video/webm;codecs="vp8,opus"',            // VP8 + Opus
+          'video/webm',
+        ]
+      : [
+          'video/mp4;codecs="avc1.42E01E"',
+          'video/mp4',
+          'video/webm;codecs="vp9"',
+          'video/webm;codecs="vp8"',
+          'video/webm',
+        ];
 
     const mime = mimeCandidates.find((m) =>
       MediaRecorder.isTypeSupported(m),
@@ -332,7 +616,7 @@ export default function App() {
     const recorder = new MediaRecorder(out, {
       mimeType: mime,
       videoBitsPerSecond: 5_000_000,
-      audioBitsPerSecond: 128_000,
+      ...(audioTracks.length ? { audioBitsPerSecond: 128_000 } : {}),
     });
 
     const chunks = [];
@@ -341,8 +625,15 @@ export default function App() {
       if (ev.data.size) chunks.push(ev.data);
     };
 
+    recorder.onerror = (ev) => {
+      console.error('MediaRecorder error:', ev.error);
+      out.getTracks().forEach((t) => t.stop());
+      recorderRef.current = null;
+      setRecording(false);
+    };
+
     recorder.onstop = () => {
-      const actualMime = recorder.mimeType;
+      const actualMime = recorder.mimeType || mime;
       const blob = new Blob(chunks, { type: actualMime });
 
       const a = document.createElement('a');
@@ -358,27 +649,29 @@ export default function App() {
       setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 
       out.getTracks().forEach((t) => t.stop());
+      recorderRef.current = null;
       setRecording(false);
     };
 
-    // recorder.start(1000);
     recorder.start();
     recorderRef.current = recorder;
     setRecording(true);
   }
 
-
-
   return (
     <div className="app">
-      <div className="above">
-        <label>
-          Event:
+      <header className="above surface-card">
+        <label className="field">
+          <span className="field-label">Event</span>
           <select
+            className="md-select"
             value={event}
             disabled={recording}
             onChange={(e) => {
-              setEvent(e.target.value);
+              const nextEvent = e.target.value;
+              setEvent(nextEvent);
+              setScramble(genScramble(nextEvent));
+              e.currentTarget.blur();
             }}
           >
             {EVENTS.map((c) => (
@@ -389,19 +682,24 @@ export default function App() {
         <div className="scramble">
           {scramble}
         </div>
-      </div>
-      <video ref={videoRef} autoPlay playsInline muted hidden />
-      <canvas ref={canvasRef} />
-      <div className="below">
+      </header>
+
+      <video ref={videoRef} autoPlay playsInline muted className="source-video" />
+      <main className="stage">
+        <canvas ref={canvasRef} />
+      </main>
+
+      <section className="below surface-card">
         <div className="controls">
-          <label>
-            Crop:
+          <label className="field">
+            <span className="field-label">Crop</span>
             <select
+              className="md-select"
               value={cropIdx}
               disabled={recording}
               onChange={(e) => {
                 setCropIdx(Number(e.target.value));
-                e.target.blur();
+                e.currentTarget.blur();
               }}
             >
               {CROPS.map((c, i) => (
@@ -409,13 +707,16 @@ export default function App() {
               ))}
             </select>
           </label>
-          <label>
-            Position:
+
+          <label className="field field-slider">
+            <span className="field-label">Position</span>
             <input
+              className="md-slider"
               type="range"
               min="-1"
               max="1"
               step="0.01"
+              disabled={CROPS[cropIdx].ratio === null}
               value={offset}
               onChange={(e) => setOffset(Number(e.target.value))}
               onPointerUp={(e) => e.currentTarget.blur()}
@@ -423,50 +724,74 @@ export default function App() {
           </label>
 
           <label className="switch-label">
-            Mirror:
+            <span className="field-label">Mirror</span>
             <input
+              className="md-switch"
               type="checkbox"
               checked={flipHorizontal}
-              onChange={(e) => setFlipHorizontal(e.target.checked)}
+              onChange={(e) => {
+                setFlipHorizontal(e.target.checked);
+                e.currentTarget.blur();
+              }}
             />
           </label>
         </div>
-        <button onClick={toggleRecording} className={recording ? 'on-rec' : ''}>
-          {recording ? 'Stop' : 'Record'}
-        </button>
-      </div>
-      <div>
-        <div className="device-settings">
-          <label>
-            Camera
-            <select
-              value={selectedCamera}
-              onChange={(e) => setSelectedCamera(e.target.value)}
-            >
-              {cameras.map((camera, index) => (
-                <option key={camera.deviceId} value={camera.deviceId}>
-                  {camera.label || `Camera ${index + 1}`}
-                </option>
-              ))}
-            </select>
-          </label>
 
-          <label>
-            Microphone
-            <select
-              value={selectedMicrophone}
-              disabled={recording}
-              onChange={(e) => setSelectedMicrophone(e.target.value)}
-            >
-              {microphones.map((mic, index) => (
-                <option key={mic.deviceId} value={mic.deviceId}>
-                  {mic.label || `Microphone ${index + 1}`}
-                </option>
-              ))}
-            </select>
-          </label>
-        </div>
-      </div>
+        <button onClick={toggleRecording} className={`rec-btn ${recording ? 'on-rec' : ''}`}>
+          <span className="rec-indicator" aria-hidden="true" />
+          <span>{recording ? 'Stop' : 'Record'}</span>
+        </button>
+      </section>
+
+      <footer className="device-settings surface-card-low">
+        {selectedCamera && sourceResolution && (
+          <span className="status-chip">
+            <span className="status-dot" aria-hidden="true" />
+            Source: {sourceResolution}
+          </span>
+        )}
+        <label className="field">
+          <span className="field-label">Camera</span>
+          <select
+            className="md-select md-select-device"
+            value={selectedCamera}
+            disabled={recording}
+            onChange={(e) => {
+              setSelectedCamera(e.target.value);
+              e.currentTarget.blur();
+            }}
+          >
+            {cameras.map((camera, index) => (
+              <option key={camera.deviceId} value={camera.deviceId}>
+                {camera.label || `Camera ${index + 1}`}
+              </option>
+            ))}
+          </select>
+        </label>
+
+        <label className="field">
+          <span className="field-label">Microphone</span>
+          <select
+            className="md-select md-select-device"
+            value={selectedMicrophone}
+            disabled={recording}
+            onChange={(e) => {
+              setSelectedMicrophone(e.target.value);
+              e.currentTarget.blur();
+            }}
+          >
+            {microphones.map((mic, index) => (
+              <option key={mic.deviceId} value={mic.deviceId}>
+                {mic.label || `Microphone ${index + 1}`}
+              </option>
+            ))}
+          </select>
+        </label>
+
+        <span className="shortcuts-hint">
+          Hold Space · → Next · R Reset
+        </span>
+      </footer>
     </div>
   );
 }
