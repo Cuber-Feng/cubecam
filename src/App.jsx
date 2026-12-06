@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { genScramble } from './tools/helper.js';
 
+const DEFAULT_TIMER_POS = { x: 0.5, y: 0.075 };
 const FALLBACK_WIDTH = 1920;
 const FALLBACK_HEIGHT = 1080;
 
@@ -172,6 +173,11 @@ export default function App() {
   const recorderRef = useRef(null);
   // 计时器状态每帧都在变，放 ref 里，避免触发 React 重渲染
   const timerRef = useRef({ state: 'idle', startTime: 0, elapsed: 0, holdTimeout: null });
+  const timerPosRef = useRef({ ...DEFAULT_TIMER_POS });
+  const timerBoundsRef = useRef(null);
+  const dragRef = useRef(null);
+  const [timerHover, setTimerHover] = useState(false);
+  const [timerDragging, setTimerDragging] = useState(false);
   const [recording, setRecording] = useState(false);
   const cropRef = useRef({ ratio: null, offset: 0 });
   const [cropIdx, setCropIdx] = useState(0);
@@ -355,13 +361,47 @@ export default function App() {
       const fontSize = Math.round(h * 0.08); // 字号随画面高度缩放
       ctx.font = `bold ${fontSize}px monospace`;
       ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
       ctx.lineWidth = fontSize / 12;
       ctx.strokeStyle = 'rgba(0,0,0,.8)';
       ctx.fillStyle =
         timer.state === 'ready' ? '#2ecc71' : timer.state === 'holding' ? '#e74c3c' : '#fff';
       const text = fmt(t);
-      ctx.strokeText(text, w / 2, fontSize * 1.15);
-      ctx.fillText(text, w / 2, fontSize * 1.15);
+
+      const metrics = ctx.measureText(text);
+      const strokePad = Math.ceil(ctx.lineWidth / 2);
+      const margin = Math.max(6, Math.round(h * 0.015));
+      const pad = strokePad + margin;
+      const leftExtent = (metrics.actualBoundingBoxLeft ?? metrics.width / 2) + pad;
+      const rightExtent = (metrics.actualBoundingBoxRight ?? metrics.width / 2) + pad;
+      const topExtent = (metrics.actualBoundingBoxAscent ?? fontSize * 0.5) + pad;
+      const bottomExtent = (metrics.actualBoundingBoxDescent ?? fontSize * 0.5) + pad;
+
+      const minX = Math.min(w / 2, leftExtent);
+      const maxX = Math.max(w / 2, w - rightExtent);
+      const minY = Math.min(h / 2, topExtent);
+      const maxY = Math.max(h / 2, h - bottomExtent);
+
+      const cx = Math.min(maxX, Math.max(minX, timerPosRef.current.x * w));
+      const cy = Math.min(maxY, Math.max(minY, timerPosRef.current.y * h));
+
+      timerBoundsRef.current = {
+        cx,
+        cy,
+        left: cx - leftExtent,
+        right: cx + rightExtent,
+        top: cy - topExtent,
+        bottom: cy + bottomExtent,
+        minX,
+        maxX,
+        minY,
+        maxY,
+        width: w,
+        height: h,
+      };
+
+      ctx.strokeText(text, cx, cy);
+      ctx.fillText(text, cx, cy);
 
       if (typeof video.requestVideoFrameCallback === 'function') {
         pendingFrame = { type: 'rvfc', id: video.requestVideoFrameCallback(draw) };
@@ -566,6 +606,86 @@ export default function App() {
     eventRef.current = event;
   }, [event]);
 
+  function getCanvasPoint(e) {
+    const cv = canvasRef.current;
+    if (!cv || !cv.width || !cv.height) return null;
+    const rect = cv.getBoundingClientRect();
+    if (!rect.width || !rect.height) return null;
+    return {
+      x: ((e.clientX - rect.left) / rect.width) * cv.width,
+      y: ((e.clientY - rect.top) / rect.height) * cv.height,
+    };
+  }
+
+  function isPointInTimer(point, bounds) {
+    if (!point || !bounds) return false;
+    const hitPad = Math.max(12, Math.round(bounds.height * 0.02));
+    return (
+      point.x >= bounds.left - hitPad &&
+      point.x <= bounds.right + hitPad &&
+      point.y >= bounds.top - hitPad &&
+      point.y <= bounds.bottom + hitPad
+    );
+  }
+
+  function handleCanvasPointerDown(e) {
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
+    const point = getCanvasPoint(e);
+    const bounds = timerBoundsRef.current;
+    if (!isPointInTimer(point, bounds)) return;
+
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    dragRef.current = {
+      pointerId: e.pointerId,
+      dx: bounds.cx - point.x,
+      dy: bounds.cy - point.y,
+    };
+    setTimerDragging(true);
+  }
+
+  function handleCanvasPointerMove(e) {
+    const point = getCanvasPoint(e);
+    const bounds = timerBoundsRef.current;
+    const drag = dragRef.current;
+
+    if (drag && drag.pointerId === e.pointerId && point && bounds) {
+      const nextCx = Math.min(bounds.maxX, Math.max(bounds.minX, point.x + drag.dx));
+      const nextCy = Math.min(bounds.maxY, Math.max(bounds.minY, point.y + drag.dy));
+      timerPosRef.current = {
+        x: nextCx / bounds.width,
+        y: nextCy / bounds.height,
+      };
+      return;
+    }
+
+    const hovering = isPointInTimer(point, bounds);
+    setTimerHover((prev) => (prev === hovering ? prev : hovering));
+  }
+
+  function handleCanvasPointerUp(e) {
+    if (dragRef.current?.pointerId === e.pointerId) {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+      dragRef.current = null;
+      setTimerDragging(false);
+    }
+  }
+
+  function handleCanvasPointerLeave() {
+    if (!dragRef.current) {
+      setTimerHover(false);
+    }
+  }
+
+  function handleCanvasDoubleClick(e) {
+    const point = getCanvasPoint(e);
+    if (isPointInTimer(point, timerBoundsRef.current)) {
+      timerPosRef.current = { ...DEFAULT_TIMER_POS };
+    }
+  }
+
   // ---------- 录制 ----------
   function toggleRecording(e) {
     e.currentTarget.blur();
@@ -661,24 +781,25 @@ export default function App() {
   return (
     <div className="app">
       <header className="above surface-card">
-        <label className="field">
-          <span className="field-label">Event</span>
-          <select
-            className="md-select"
-            value={event}
-            disabled={recording}
-            onChange={(e) => {
-              const nextEvent = e.target.value;
-              setEvent(nextEvent);
-              setScramble(genScramble(nextEvent));
-              e.currentTarget.blur();
-            }}
-          >
-            {EVENTS.map((c) => (
-              <option key={c.label} value={c.value}>{c.label}</option>
-            ))}
-          </select>
-        </label>
+        {!recording && (
+          <label className="field">
+            <span className="field-label">Event</span>
+            <select
+              className="md-select"
+              value={event}
+              onChange={(e) => {
+                const nextEvent = e.target.value;
+                setEvent(nextEvent);
+                setScramble(genScramble(nextEvent));
+                e.currentTarget.blur();
+              }}
+            >
+              {EVENTS.map((c) => (
+                <option key={c.label} value={c.value}>{c.label}</option>
+              ))}
+            </select>
+          </label>
+        )}
         <div className="scramble">
           {scramble}
         </div>
@@ -686,56 +807,66 @@ export default function App() {
 
       <video ref={videoRef} autoPlay playsInline muted className="source-video" />
       <main className="stage">
-        <canvas ref={canvasRef} />
+        <canvas
+          ref={canvasRef}
+          className={timerDragging ? 'timer-dragging' : timerHover ? 'timer-hover' : ''}
+          onPointerDown={handleCanvasPointerDown}
+          onPointerMove={handleCanvasPointerMove}
+          onPointerUp={handleCanvasPointerUp}
+          onPointerCancel={handleCanvasPointerUp}
+          onPointerLeave={handleCanvasPointerLeave}
+          onDoubleClick={handleCanvasDoubleClick}
+        />
       </main>
 
-      <section className="below surface-card">
-        <div className="controls">
-          <label className="field">
-            <span className="field-label">Crop</span>
-            <select
-              className="md-select"
-              value={cropIdx}
-              disabled={recording}
-              onChange={(e) => {
-                setCropIdx(Number(e.target.value));
-                e.currentTarget.blur();
-              }}
-            >
-              {CROPS.map((c, i) => (
-                <option key={c.label} value={i}>{c.label}</option>
-              ))}
-            </select>
-          </label>
+      <section className={`below ${recording ? 'below-recording' : 'surface-card'}`}>
+        {!recording && (
+          <div className="controls">
+            <label className="field">
+              <span className="field-label">Crop</span>
+              <select
+                className="md-select"
+                value={cropIdx}
+                onChange={(e) => {
+                  setCropIdx(Number(e.target.value));
+                  e.currentTarget.blur();
+                }}
+              >
+                {CROPS.map((c, i) => (
+                  <option key={c.label} value={i}>{c.label}</option>
+                ))}
+              </select>
+            </label>
 
-          <label className="field field-slider">
-            <span className="field-label">Position</span>
-            <input
-              className="md-slider"
-              type="range"
-              min="-1"
-              max="1"
-              step="0.01"
-              disabled={CROPS[cropIdx].ratio === null}
-              value={offset}
-              onChange={(e) => setOffset(Number(e.target.value))}
-              onPointerUp={(e) => e.currentTarget.blur()}
-            />
-          </label>
+            <label className="field field-slider">
+              <span className="field-label">Position</span>
+              <input
+                className="md-slider"
+                type="range"
+                min="-1"
+                max="1"
+                step="0.01"
+                disabled={CROPS[cropIdx].ratio === null}
+                value={offset}
+                onChange={(e) => setOffset(Number(e.target.value))}
+                onPointerUp={(e) => e.currentTarget.blur()}
+              />
+            </label>
 
-          <label className="switch-label">
-            <span className="field-label">Mirror</span>
-            <input
-              className="md-switch"
-              type="checkbox"
-              checked={flipHorizontal}
-              onChange={(e) => {
-                setFlipHorizontal(e.target.checked);
-                e.currentTarget.blur();
-              }}
-            />
-          </label>
-        </div>
+            <label className="switch-label">
+              <span className="field-label">Mirror</span>
+              <input
+                className="md-switch"
+                type="checkbox"
+                checked={flipHorizontal}
+                onChange={(e) => {
+                  setFlipHorizontal(e.target.checked);
+                  e.currentTarget.blur();
+                }}
+              />
+            </label>
+          </div>
+        )}
 
         <button onClick={toggleRecording} className={`rec-btn ${recording ? 'on-rec' : ''}`}>
           <span className="rec-indicator" aria-hidden="true" />
@@ -743,55 +874,55 @@ export default function App() {
         </button>
       </section>
 
-      <footer className="device-settings surface-card-low">
-        {selectedCamera && sourceResolution && (
-          <span className="status-chip">
-            <span className="status-dot" aria-hidden="true" />
-            Source: {sourceResolution}
+      {!recording && (
+        <footer className="device-settings surface-card-low">
+          {selectedCamera && sourceResolution && (
+            <span className="status-chip">
+              <span className="status-dot" aria-hidden="true" />
+              Source: {sourceResolution}
+            </span>
+          )}
+          <label className="field">
+            <span className="field-label">Camera</span>
+            <select
+              className="md-select md-select-device"
+              value={selectedCamera}
+              onChange={(e) => {
+                setSelectedCamera(e.target.value);
+                e.currentTarget.blur();
+              }}
+            >
+              {cameras.map((camera, index) => (
+                <option key={camera.deviceId} value={camera.deviceId}>
+                  {camera.label || `Camera ${index + 1}`}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="field">
+            <span className="field-label">Microphone</span>
+            <select
+              className="md-select md-select-device"
+              value={selectedMicrophone}
+              onChange={(e) => {
+                setSelectedMicrophone(e.target.value);
+                e.currentTarget.blur();
+              }}
+            >
+              {microphones.map((mic, index) => (
+                <option key={mic.deviceId} value={mic.deviceId}>
+                  {mic.label || `Microphone ${index + 1}`}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <span className="shortcuts-hint">
+            Hold Space · → Next · R Reset · Drag Timer (2× Reset)
           </span>
-        )}
-        <label className="field">
-          <span className="field-label">Camera</span>
-          <select
-            className="md-select md-select-device"
-            value={selectedCamera}
-            disabled={recording}
-            onChange={(e) => {
-              setSelectedCamera(e.target.value);
-              e.currentTarget.blur();
-            }}
-          >
-            {cameras.map((camera, index) => (
-              <option key={camera.deviceId} value={camera.deviceId}>
-                {camera.label || `Camera ${index + 1}`}
-              </option>
-            ))}
-          </select>
-        </label>
-
-        <label className="field">
-          <span className="field-label">Microphone</span>
-          <select
-            className="md-select md-select-device"
-            value={selectedMicrophone}
-            disabled={recording}
-            onChange={(e) => {
-              setSelectedMicrophone(e.target.value);
-              e.currentTarget.blur();
-            }}
-          >
-            {microphones.map((mic, index) => (
-              <option key={mic.deviceId} value={mic.deviceId}>
-                {mic.label || `Microphone ${index + 1}`}
-              </option>
-            ))}
-          </select>
-        </label>
-
-        <span className="shortcuts-hint">
-          Hold Space · → Next · R Reset
-        </span>
-      </footer>
+        </footer>
+      )}
     </div>
   );
 }
