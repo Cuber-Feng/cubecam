@@ -278,6 +278,7 @@ export default function App() {
     const timer = timerRef.current;
     let cancelled = false;
     let pendingFrame = null;
+    let justStop = performance.now();
 
     function cancelScheduledFrame() {
       if (!pendingFrame) return;
@@ -431,6 +432,7 @@ export default function App() {
         timer.elapsed = performance.now() - timer.startTime;
         timer.state = 'idle';
         setScramble(genScramble(eventRef.current));
+        justStop = performance.now();
       } else if (e.code === 'Space' && timer.state === 'idle') {
         e.preventDefault(); // 防止空格触发按钮点击/页面滚动
         timer.state = 'holding';
@@ -440,7 +442,7 @@ export default function App() {
       } else if (e.code === 'ArrowRight' && timer.state === 'idle' && !isFormElement) {
         e.preventDefault();
         setScramble(genScramble(eventRef.current));
-      } else if (e.code === 'KeyR' && timer.state === 'idle' && !isFormElement) {
+      } else if (e.code === 'KeyR' && timer.state === 'idle' && !isFormElement && performance.now() - justStop > 1000) {
         e.preventDefault();
         timer.elapsed = 0;
       }
@@ -701,19 +703,19 @@ export default function App() {
     // 优先选择 Resolve 兼容性更好的编码组合
     const mimeCandidates = audioTracks.length
       ? [
-          'video/mp4;codecs="avc1.42E01E,mp4a.40.2"', // H.264 + AAC
-          'video/mp4;codecs="avc1,mp4a.40.2"',       // H.264 + AAC
-          'video/webm;codecs="vp9,opus"',            // VP9 + Opus
-          'video/webm;codecs="vp8,opus"',            // VP8 + Opus
-          'video/webm',
-        ]
+        'video/mp4;codecs="avc1.42E01E,mp4a.40.2"', // H.264 + AAC
+        'video/mp4;codecs="avc1,mp4a.40.2"',       // H.264 + AAC
+        'video/webm;codecs="vp9,opus"',            // VP9 + Opus
+        'video/webm;codecs="vp8,opus"',            // VP8 + Opus
+        'video/webm',
+      ]
       : [
-          'video/mp4;codecs="avc1.42E01E"',
-          'video/mp4',
-          'video/webm;codecs="vp9"',
-          'video/webm;codecs="vp8"',
-          'video/webm',
-        ];
+        'video/mp4;codecs="avc1.42E01E"',
+        'video/mp4',
+        'video/webm;codecs="vp9"',
+        'video/webm;codecs="vp8"',
+        'video/webm',
+      ];
 
     const mime = mimeCandidates.find((m) =>
       MediaRecorder.isTypeSupported(m),
