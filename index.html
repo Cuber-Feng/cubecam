@@ -4,13 +4,24 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <link rel="icon" type="image/png" sizes="64x64" href="/favicon-64x64.png" />
+  <!-- <link rel="icon" type="image/png" sizes="64x64" href="/favicon-64x64.png" /> -->
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <title>Cube Camera - Record Video with Timer</title>
 </head>
 
 <body>
   <div id="root"></div>
   <script type="module" src="/src/main.jsx"></script>
+  <script>
+    const favicon = document.querySelector('link[rel="icon"]');
+    const darkMedia = window.matchMedia('(prefers-color-scheme: dark)');
+    function refreshFavicon() {
+      if (!favicon) return;
+      const baseHref = favicon.getAttribute('href').split('?')[0];
+      favicon.setAttribute('href', `${baseHref}?t=${Date.now()}`);
+    }
+    darkMedia.addEventListener('change', refreshFavicon);
+  </script>
 </body>
 
 </html>
